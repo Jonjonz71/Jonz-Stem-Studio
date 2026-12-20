@@ -1,0 +1,24 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the license found in the
+# LICENSE file in the root directory of this source tree.
+cff-version: 1.2.0
+message: "If you use this software, please cite the paper below."
+title: "DeFormer: Latent-Based Music Source Separation Beyond Four Stems"
+authors:
+  - family-names: "Tal"
+    given-names: "Or"
+  - family-names: "Adi"
+    given-names: "Yossi"
+preferred-citation:
+  type: conference-paper
+  title: "DeFormer: Latent-Based Music Source Separation Beyond Four Stems"
+  authors:
+    - family-names: "Tal"
+      given-names: "Or"
+    - family-names: "Adi"
+      given-names: "Yossi"
+  collection-title: "International Conference on Learning Representations (ICLR)"
+  year: 2027
+  url: "https://arxiv.org/abs/2612.27220"

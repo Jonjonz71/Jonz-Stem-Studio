@@ -1,0 +1,149 @@
+name: Release Windows x64
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      TAG: v0.1.0-beta.6
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Restore app icon (exact bytes)
+        shell: bash
+        run: |
+          if [ ! -f DeFormerApp/Jonz.ico ]; then
+            python - <<'PY'
+          import base64, hashlib, pathlib
+          b = base64.b64decode(pathlib.Path("DeFormerApp/Jonz.ico.b64").read_text())
+          assert hashlib.sha256(b).hexdigest() == "41de48b7a48baf17f0def6de6b56c44e58ec24d2ba905cf7632188c4abcf5f66"
+          pathlib.Path("DeFormerApp/Jonz.ico").write_bytes(b)
+          PY
+            rm DeFormerApp/Jonz.ico.b64
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -A DeFormerApp
+            git commit -m "Add Jonz.ico app icon"
+            git push origin HEAD:main
+          fi
+
+      - name: Pin .NET 8 SDK
+        shell: bash
+        run: echo '{"sdk":{"version":"8.0.100","rollForward":"latestFeature"}}' > global.json
+
+      - name: Publish self-contained WinUI 3 app
+        shell: bash
+        run: dotnet publish DeFormerApp/DeFormerApp.csproj -p:Platform=x64 -c Release -o crop-build
+
+      - name: Package Windows x64 ZIP and checksums
+        shell: bash
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import subprocess, zipfile, hashlib
+          root = Path.cwd()
+          out = root / "release-out"
+          work = out / "work"
+          work.mkdir(parents=True, exist_ok=True)
+          prefix = "Jonz-Stem-Studio/"
+          name = "Jonz-Stem-Studio-0.1-beta6"
+          source = work / (name + "-source.zip")
+          binary = out / (name + "-win-x64.zip")
+          subprocess.run(["git", "archive", "--prefix=" + prefix, "-o", str(source), "HEAD"], check=True)
+          nuget = Path.home() / ".nuget" / "packages"
+          def pkgdir(pkg):
+              versions = sorted(p for p in (nuget / pkg).iterdir() if p.is_dir())
+              assert versions, pkg
+              return versions[-1]
+          with zipfile.ZipFile(binary, "w", zipfile.ZIP_DEFLATED, compresslevel=5) as z:
+              with zipfile.ZipFile(source) as src:
+                  for item in src.namelist():
+                      rel = item[len(prefix):]
+                      if rel.startswith(("DeFormerApp/", ".git")) or rel == "make_icon.py":
+                          continue
+                      z.writestr(item, src.read(item))
+              for f in sorted(Path("crop-build").rglob("*")):
+                  if f.is_file() and f.suffix.lower() != ".pdb":
+                      z.write(f, prefix + "app/" + f.relative_to("crop-build").as_posix())
+              for package, notices in [
+                  ("microsoft.netcore.app.runtime.win-x64", ["LICENSE.TXT", "THIRD-PARTY-NOTICES.TXT"]),
+                  ("microsoft.windowsappsdk", ["license.txt", "NOTICE.txt"]),
+                  ("microsoft.web.webview2", ["LICENSE.txt", "NOTICE.txt"])]:
+                  folder = pkgdir(package)
+                  for doc in notices:
+                      z.write(folder / doc, prefix + "licenses/" + package + "/" + doc)
+          with zipfile.ZipFile(binary) as files:
+              assert not files.testzip()
+              names = files.namelist()
+              assert prefix + "app/JonzStemStudio.exe" in names
+              assert prefix + "Setup.cmd" in names and prefix + "NOTICE.md" in names and prefix + "LICENSE" in names
+              for item in names:
+                  assert not item.endswith((".pt", ".pdb", ".wav", ".flac")) and "/.venv/" not in item
+                  data = files.read(item).lower()
+                  for token in ["jonjo", "c:\\workspace"]:
+                      assert token.encode() not in data and token.encode("utf-16le") not in data, item
+              print(binary.name, binary.stat().st_size, len(names))
+          digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+          (out / "SHA256SUMS.txt").write_text(digest + "  " + binary.name + "\n", encoding="utf-8", newline="")
+          (out / "sha256.txt").write_text(digest, encoding="utf-8")
+          PY
+
+      - name: Create pre-release
+        shell: bash
+        run: |
+          SHA=$(cat release-out/sha256.txt)
+          cat > release-out/notes.md <<EOF
+          Free, independent 12-stem music separation for Windows 11 x64, powered by Meta's DeFormer. **Noncommercial use only (CC BY-NC 4.0).**
+
+          ## Download
+
+          **Download \`Jonz-Stem-Studio-0.1-beta6-win-x64.zip\`** (about 64 MiB) below. This is the Windows app. Ignore the automatic "Source code" archives unless you are a developer.
+
+          SHA-256: \`$SHA\`
+
+          ## Install
+
+          1. Extract the full ZIP into a short, permanent, writable folder.
+          2. Read NOTICE.md and LICENSE, then run **Setup.cmd** and type YES to agree to the noncommercial terms.
+          3. Choose Small (about 184 MB), Medium (about 610 MB) or both. Start with Small. Setup needs internet access; installed models run offline.
+
+          ## System requirements
+
+          Suggestions from one test PC, not tested minimums.
+
+          - Windows 11 x64. Core i5 / Ryzen 5 with 16 GB RAM recommended (Core i7 / Ryzen 7 with 32 GB is comfortable).
+          - NVIDIA GPU with CUDA and native hardware BF16, plus a recent driver. Tested on an RTX 5060 8 GB with driver 610.88. System RAM cannot substitute for GPU memory. No CPU-only, AMD, Intel or Mac backend in Beta 6.
+          - GPU memory: 4 GB experimental (may run out of memory even on Small); 6 GB unverified, Fast / Small only; 8 GB recommended tested class (Small and Medium; short tone test peak reserved 3.98 GiB Small, 6.12 GiB Medium); 12 GB and above expected to run both (untested).
+          - Disk: 8 GiB free required at the install location, 20 GB free on an SSD recommended (about 5.5 GB installed with the app, Python environment and both models).
+          - 64-bit Python 3.12 (on PATH or the Windows Python launcher) and the Microsoft Visual C++ x64 Redistributable if missing. The ZIP includes the .NET runtime. WAV and FLAC work directly; MP3, M4A and OGG need FFmpeg.
+
+          ## What is in Beta 6
+
+          - Waveform crop by dragging or typing start and end times, with preview.
+          - 12-instrument picker (Select all, Clear, Done). A subset keeps every requested track even if quiet. With all 12 selected a -45 dB RMS activity filter skips empty stems (set Skip below to Off to keep all 12).
+          - WAV 32-bit float and FLAC 24-bit export into separate take folders, Load stems, solo, mute, stop, volume, playback clock and ETA.
+          - Instrument identification can still be wrong and stems can contain bleed from other instruments.
+
+          ## License and attribution
+
+          DeFormer code and model weights are by Meta and affiliates, licensed under [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/). Noncommercial use only. This is an independent project, not affiliated with or endorsed by Meta. See NOTICE.md, THIRD_PARTY.md and UPSTREAM.md. Your audio is processed locally and is not uploaded.
+          EOF
+          gh release create "$TAG" \
+            release-out/Jonz-Stem-Studio-0.1-beta6-win-x64.zip \
+            release-out/SHA256SUMS.txt \
+            --target "$(git rev-parse HEAD)" \
+            --prerelease \
+            --title "Jonz Stem Studio 0.1 Beta 6" \
+            --notes-file release-out/notes.md
