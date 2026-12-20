@@ -448,4 +448,104 @@ public sealed partial class MainWindow : Window
         {
             var songDir = Path.Combine(outRoot, Path.GetFileNameWithoutExtension(input));
             if (Directory.Exists(songDir) || File.Exists(songDir))
-                outRoot = Path.Combine(outRoot, "Take-
+                outRoot = Path.Combine(outRoot, "Take-" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff"));
+            Directory.CreateDirectory(outRoot);
+            _lastOutput = outRoot;
+            var ext = Path.GetExtension(input).ToLowerInvariant();
+            if (!DirectExts.Contains(ext))
+            {
+                var ff = FindFfmpeg();
+                if (ff == null) { StatusText.Text = "FFmpeg required"; Log("ffmpeg not found; cannot read " + ext + " files. Use WAV or FLAC."); return; }
+                tempDir = Path.Combine(Path.GetTempPath(), "DeFormer_" + Guid.NewGuid().ToString("N")[..8]);
+                Directory.CreateDirectory(tempDir);
+                var wav = Path.Combine(tempDir, Path.GetFileNameWithoutExtension(input) + ".wav");
+                Log("Converting " + ext + " to WAV with ffmpeg...");
+                var cv = new ProcessStartInfo(ff) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true };
+                foreach (var a in new[] { "-y", "-hide_banner", "-loglevel", "error", "-i", input, "-vn", "-c:a", "pcm_f32le", wav }) cv.ArgumentList.Add(a);
+                using (var c = Process.Start(cv)!)
+                {
+                    _proc = c;
+                    var err = await c.StandardError.ReadToEndAsync();
+                    await c.WaitForExitAsync();
+                    if (_cancelled) { StatusText.Text = "Cancelled"; Log("Cancelled."); return; }
+                    if (c.ExitCode != 0 || !File.Exists(wav)) { StatusText.Text = "Conversion failed"; Log("ffmpeg failed: " + err); return; }
+                }
+                input = wav;
+            }
+
+            Log("Model: " + model + "   Stems: " + (stemList ?? (skipSilent ? "all (silent ones skipped)" : "all 12 (keep all)")) + "   Output: " + outRoot);
+            Log("Loading model in low-memory mode. Processing time varies by GPU.");
+            var psi = new ProcessStartInfo(_python)
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8,
+                WorkingDirectory = _root,
+            };
+            psi.Environment["PYTHONIOENCODING"] = "utf-8";
+            psi.Environment["PYTHONUNBUFFERED"] = "1";
+            psi.Environment.Remove("JONZ_RANGE_MS");
+            if(crop) psi.Environment["JONZ_RANGE_MS"]=$"{fromMs},{toMs}";
+            psi.Environment["DEFORMER_SILENT_DB"] = skipSilent ? threshold : "-45";
+            psi.Environment["DEFORMER_SKIP_SILENT"] = skipSilent ? "1" : "0";
+            if (stemList != null) psi.Environment["DEFORMER_ONLY_STEMS"] = stemList;
+            else psi.Environment.Remove("DEFORMER_ONLY_STEMS");
+            foreach (var a in new[] { "-u", Path.Combine(_root, "engine.py"), "--ckpt", ckpt, input, "-o", outRoot, "--format", fmt }) psi.ArgumentList.Add(a);
+            if (stemList != null) { psi.ArgumentList.Add("--stems"); psi.ArgumentList.Add(stemList); }
+
+            var p = new Process { StartInfo = psi, EnableRaisingEvents = true };
+            p.OutputDataReceived += (_, a) => { if (a.Data != null) DispatcherQueue.TryEnqueue(() => { if (!TryProgress(a.Data)) Log(a.Data); }); };
+            p.ErrorDataReceived += (_, a) => { if (a.Data != null) DispatcherQueue.TryEnqueue(() => { if (!TryProgress(a.Data)) Log(a.Data); }); };
+            estimatedTotal=null; elapsed.Restart();
+            _timer = DispatcherQueue.CreateTimer();
+            _timer.Interval = TimeSpan.FromSeconds(1);
+            _timer.Tick += (_, _) => StatusText.Text = ProcessingStatus();
+            _timer.Start();
+            p.Start();
+            _proc = p;
+            p.BeginOutputReadLine();
+            p.BeginErrorReadLine();
+            await Task.Run(() => p.WaitForExit());
+            _timer.Stop();
+
+            if (_cancelled) { Log("Cancelled."); StatusText.Text = "Cancelled"; return; }
+            if (p.ExitCode != 0) { Log("Failed (exit code " + p.ExitCode + ")."); StatusText.Text = "Failed. See processing log."; Details.IsExpanded=true; return; }
+
+            var stemDir = Path.Combine(outRoot, Path.GetFileNameWithoutExtension(_songPath));
+            Log("Done in " + Clock(elapsed.Elapsed) + ". Stems saved to:");
+            Log(stemDir);
+            if (!Directory.Exists(stemDir) || Directory.GetFiles(stemDir).Length == 0)
+                Log("No stems passed the filter. Set Skip below to Off or a lower threshold.");
+            if (Directory.Exists(stemDir))
+                foreach (var f in Directory.GetFiles(stemDir).OrderBy(x => x))
+                    Log("   " + Path.GetFileName(f) + "  (" + new FileInfo(f).Length / 1024 / 1024 + " MB)");
+            _previewFolder = stemDir;
+            if (Directory.Exists(stemDir))
+                foreach (var file in Directory.GetFiles(stemDir, "*." + fmt).OrderBy(x => x))
+                    PreviewStem.Items.Add(Path.GetFileName(file));
+            if (PreviewStem.Items.Count > 0) { Empty.Visibility = Visibility.Collapsed; PreviewStem.SelectedIndex = 0; }
+            StatusText.Text = "Done";
+        }
+        catch (Exception ex)
+        {
+            Log("Error: " + ex.Message);
+            StatusText.Text = "Error";
+        }
+        finally
+        {
+            _timer?.Stop();
+            _proc = null;
+            if (tempDir != null) { try { Directory.Delete(tempDir, true); } catch { } }
+            SetBusy(false);
+        }
+    }
+
+    private void Cancel_Click(object sender, RoutedEventArgs e)
+    {
+        _cancelled = true;
+        try { if (_proc is { HasExited: false }) _proc.Kill(true); } catch (Exception ex) { Log("Cancel: " + ex.Message); }
+    }
+}
